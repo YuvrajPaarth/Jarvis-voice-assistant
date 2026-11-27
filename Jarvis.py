@@ -165,7 +165,10 @@ whisper_model = whisper.load_model("base")
 
 # ---------------- Embeddings ----------------
 def embed_text(text: str):
-    """Call Ollama's local embedding endpoint. Returns a list[float] or None on failure."""
+    """Call Ollama's local embedding endpoint. Returns a list[float] or None on failure.
+
+    Returns None on: any exception, non-JSON body, missing/empty/non-list 'embedding'.
+    """
     try:
         resp = requests.post(
             OLLAMA_EMBED_URL,
@@ -173,8 +176,17 @@ def embed_text(text: str):
             timeout=30,
         )
         resp.raise_for_status()
-        return resp.json().get("embedding")
-    except requests.exceptions.RequestException as e:
+        try:
+            body = resp.json()
+        except Exception:
+            print("[embed error] non-JSON response body")
+            return None
+        vec = body.get("embedding")
+        if not vec or not isinstance(vec, list):
+            print(f"[embed error] missing or empty 'embedding' field: {type(vec)}")
+            return None
+        return vec
+    except Exception as e:
         print(f"[embed error] {e}")
         return None
 
@@ -258,16 +270,37 @@ def load_index_cache() -> dict:
     if os.path.exists(INDEX_CACHE):
         try:
             with open(INDEX_CACHE, "r") as f:
-                return json.load(f)
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+            return {}   # corrupt cache -> full reindex
         except Exception:
             return {}
     return {}
 
 
 def save_index_cache(cache: dict):
+    """Atomically persist the index cache (write temp file, then os.replace)."""
     os.makedirs(os.path.dirname(INDEX_CACHE), exist_ok=True)
-    with open(INDEX_CACHE, "w") as f:
+    tmp = INDEX_CACHE + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(cache, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, INDEX_CACHE)
+
+
+def _chroma_count_ok(collection, path: str, h: str, n: int) -> bool:
+    """True if Chroma holds exactly n IDs for this source, all starting with f"{path}::{h}::"."""
+    try:
+        got = collection.get(where={"source": path}, include=[])
+        ids = got.get("ids", [])
+    except Exception:
+        return False
+    if len(ids) != n:
+        return False
+    prefix = f"{path}::{h}::"
+    return all(isinstance(i, str) and i.startswith(prefix) for i in ids)
 
 
 def build_index():
@@ -279,7 +312,7 @@ def build_index():
     cache = load_index_cache()
     SKIP_DIRS = {".git", "node_modules", "venv", ".venv", "__pycache__", ".jarvis"}
 
-    indexed, skipped = 0, 0
+    indexed, unchanged, failed = 0, 0, 0
     for root_dir, dirs, files in os.walk(FILES_FOLDER):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for fname in files:
@@ -296,36 +329,94 @@ def build_index():
                                     ".yml", ".pdf", ".docx", ".xlsx", ".xls", ".pages")):
                 continue
 
-            h = file_hash(path)
-            if cache.get(path) == h:
-                skipped += 1
-                continue
-
-            text = extract_text(path, fname)
-            if not text.strip():
-                continue
-
             try:
-                  collection.delete(where={"source": path})
-            except Exception as e:
-                print(f"[index] Warning: could not delete old chunks for {fname}: {e}")
+                # ---- File hash BEFORE reading the file (order kept) ----
+                h = file_hash(path)
 
-            chunks = chunk_text(text)
-            for i, chunk in enumerate(chunks):
-                vec = embed_text(chunk)
-                if vec is None:
+                # ---- Skip only if cache hash matches AND Chroma actually has the chunks ----
+                entry = cache.get(path)
+                if (isinstance(entry, dict)
+                        and entry.get("hash") == h
+                        and _chroma_count_ok(collection, path, h, entry.get("chunks", -1))):
+                    unchanged += 1
                     continue
-                collection.upsert(
-                    ids=[f"{path}::{i}"],
-                    embeddings=[vec],
-                    documents=[chunk],
-                    metadatas=[{"source": path}],
-                )
-            cache[path] = h
-            indexed += 1
 
-    save_index_cache(cache)
-    print(f"[index] {indexed} files (re)indexed, {skipped} unchanged/skipped.")
+                text = extract_text(path, fname)
+                if not text.strip():
+                    continue
+
+                chunks = chunk_text(text)
+                if not chunks:
+                    continue
+
+                # ---- Embed ALL chunks before writing anything to Chroma ----
+                vectors = []
+                ok = True
+                for chunk in chunks:
+                    vec = embed_text(chunk)
+                    if not vec or not isinstance(vec, list) or not vec:
+                        print(f"[index] Embedding failed for {fname} — file aborted, "
+                              f"cache entry unchanged, previous version (if any) intact.")
+                        ok = False
+                        break
+                    vectors.append(vec)
+                if not ok:
+                    failed += 1
+                    continue
+
+                # ---- Upsert new-format IDs in batches of <=100 ----
+                new_ids = [f"{path}::{h}::{i}" for i in range(len(chunks))]
+                metadatas = [
+                    {"source": path, "version": h, "chunk_index": i}
+                    for i in range(len(chunks))
+                ]
+                written_ids = []
+                BATCH = 100
+                try:
+                    for start in range(0, len(chunks), BATCH):
+                        end = start + BATCH
+                        collection.upsert(
+                            ids=new_ids[start:end],
+                            embeddings=vectors[start:end],
+                            documents=chunks[start:end],
+                            metadatas=metadatas[start:end],
+                        )
+                        written_ids.extend(new_ids[start:end])
+                except Exception as e:
+                    # ---- Rollback IDs written for this attempt (best effort) ----
+                    print(f"[index] Batch upsert failed for {fname}: {e} — rolling back")
+                    try:
+                        if written_ids:
+                            collection.delete(ids=written_ids)
+                    except Exception as e2:
+                        print(f"[index] Rollback (partial) failed for {fname}: {e2}")
+                    failed += 1
+                    continue   # cache untouched, previous version intact
+
+                # ---- Cleanup: delete stale/legacy IDs not in the new ID set ----
+                try:
+                    got = collection.get(where={"source": path}, include=[])
+                    new_id_set = set(new_ids)
+                    stale = [i for i in got.get("ids", []) if i not in new_id_set]
+                    if stale:
+                        collection.delete(ids=stale)
+                except Exception as e:
+                    # Cleanup failed -> do NOT update cache (file retries next run)
+                    print(f"[index] Stale-chunk cleanup failed for {fname}: {e} — "
+                          f"cache not updated, file will be retried next run.")
+                    failed += 1
+                    continue
+
+                # ---- Success: update cache atomically after each successful file ----
+                cache[path] = {"hash": h, "chunks": len(chunks)}
+                save_index_cache(cache)
+                indexed += 1
+
+            except Exception as e:
+                print(f"[index] Error indexing {fname}: {e}")
+                failed += 1
+
+    print(f"[index] indexed={indexed} unchanged={unchanged} failed={failed}")
 
 
 def retrieve_context(question: str, k: int = TOP_K) -> str:
