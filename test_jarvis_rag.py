@@ -540,3 +540,308 @@ def test_T12_unchanged_file_no_embed(tmp_path, monkeypatch):
     Jarvis.build_index()
 
     assert embed_called["n"] == 0, "embed_text should not be called for an unchanged file"
+
+
+# ###########################################################################
+# P2 – stale-data cleanup tests (S1..S12)
+# ###########################################################################
+WORDS = " ".join(f"w{i}" for i in range(700))   # -> 4 chunks
+
+
+def brain(tmp_path, name=""):
+    return str(tmp_path / "jarvis_brain" / name) if name else str(tmp_path / "jarvis_brain")
+
+
+def docs_for(path):
+    ids = chroma_ids_for(path)
+    got = get_col().get(ids=ids, include=["documents"])
+    return dict(zip(got["ids"], got["documents"]))
+
+
+def put_chunks(path, n=2, tag="x"):
+    """Insert chunks straight into Chroma for `path` (no cache entry)."""
+    get_col().upsert(
+        ids=[f"{path}::{tag}::{i}" for i in range(n)],
+        embeddings=[good_embed(f"{tag}{i}") for i in range(n)],
+        documents=[f"{tag} doc {i}" for i in range(n)],
+        metadatas=[{"source": path} for _ in range(n)],
+    )
+
+
+def summary(capsys):
+    out = capsys.readouterr().out
+    lines = [l for l in out.splitlines() if l.startswith("[index] indexed=")]
+    return out, (lines[-1] if lines else "")
+
+
+def test_S1_deleted_file_removed_others_identical(tmp_path, monkeypatch, capsys):
+    a = write_file(tmp_path, "a.txt", WORDS)
+    b = write_file(tmp_path, "b.txt", WORDS.replace("w", "b"))
+    monkeypatch.setattr(Jarvis, "embed_text", good_embed)
+    Jarvis.build_index()
+    b_before = docs_for(b)
+    assert b_before and chroma_ids_for(a)
+
+    os.remove(a)
+    capsys.readouterr()
+    Jarvis.build_index()
+    out, line = summary(capsys)
+
+    assert chroma_ids_for(a) == []
+    assert a not in load_cache(tmp_path)
+    assert docs_for(b) == b_before
+    assert "removed=1" in line
+    assert f"removed stale entry: {a}" in out
+
+
+def test_S2_rename_no_duplicates(tmp_path, monkeypatch):
+    old = write_file(tmp_path, "old.txt", WORDS)
+    monkeypatch.setattr(Jarvis, "embed_text", good_embed)
+    Jarvis.build_index()
+    n = len(chroma_ids_for(old))
+    assert n > 0
+
+    new = brain(tmp_path, "new.txt")
+    os.rename(old, new)
+    Jarvis.build_index()
+
+    assert chroma_ids_for(old) == []
+    assert len(chroma_ids_for(new)) == n
+    assert set(load_cache(tmp_path).keys()) == {new}
+    assert load_cache(tmp_path)[new]["chunks"] == n
+
+
+def test_S3_rename_while_embed_fails(tmp_path, monkeypatch):
+    old = write_file(tmp_path, "old.txt", WORDS)
+    keep = write_file(tmp_path, "keep.txt", WORDS.replace("w", "k"))
+    monkeypatch.setattr(Jarvis, "embed_text", good_embed)
+    Jarvis.build_index()
+    n = len(chroma_ids_for(old))
+
+    new = brain(tmp_path, "new.txt")
+    os.rename(old, new)
+    monkeypatch.setattr(Jarvis, "embed_text", lambda t: None)
+    Jarvis.build_index()
+
+    assert chroma_ids_for(old) == []
+    assert chroma_ids_for(new) == []
+    cache = load_cache(tmp_path)
+    assert old not in cache and new not in cache
+    assert keep in cache
+
+    monkeypatch.setattr(Jarvis, "embed_text", good_embed)
+    Jarvis.build_index()
+    assert len(chroma_ids_for(new)) == n
+    assert isinstance(load_cache(tmp_path)[new], dict)
+
+
+def test_S4_similar_sibling_names_untouched(tmp_path, monkeypatch):
+    a = write_file(tmp_path, "a.txt", WORDS)
+    bak = write_file(tmp_path, "a.txt.bak", "sibling bak")
+    two = write_file(tmp_path, "a.txt2", "sibling two")
+    monkeypatch.setattr(Jarvis, "embed_text", good_embed)
+    Jarvis.build_index()
+    # siblings have non-indexable extensions: put their chunks + cache entries in by hand
+    put_chunks(bak, 2, "bak")
+    put_chunks(two, 2, "two")
+    cache = load_cache(tmp_path)
+    cache[bak] = {"hash": "h", "chunks": 2}
+    cache[two] = {"hash": "h", "chunks": 2}
+    Jarvis.save_index_cache(cache)
+    bak_before, two_before = docs_for(bak), docs_for(two)
+
+    os.remove(a)
+    Jarvis.build_index()
+
+    assert chroma_ids_for(a) == []
+    assert docs_for(bak) == bak_before and bak_before
+    assert docs_for(two) == two_before and two_before
+    cache = load_cache(tmp_path)
+    assert a not in cache and bak in cache and two in cache
+
+
+def test_S5_missing_folder_and_walk_error_delete_nothing(tmp_path, monkeypatch, capsys):
+    a = write_file(tmp_path, "a.txt", WORDS)
+    b = write_file(tmp_path, "b.txt", WORDS.replace("w", "b"))
+    monkeypatch.setattr(Jarvis, "embed_text", good_embed)
+    Jarvis.build_index()
+    a_before, b_before = docs_for(a), docs_for(b)
+    cache_before = load_cache(tmp_path)
+    assert a_before and b_before
+
+    # (a) FILES_FOLDER missing
+    monkeypatch.setattr(Jarvis, "FILES_FOLDER", str(tmp_path / "does_not_exist"))
+    capsys.readouterr()
+    Jarvis.build_index()
+    out, _ = summary(capsys)
+    assert "WARNING" in out
+    assert docs_for(a) == a_before and docs_for(b) == b_before
+    assert load_cache(tmp_path) == cache_before
+
+    # (b) injected os.walk error, with a.txt really deleted (it would be stale)
+    monkeypatch.setattr(Jarvis, "FILES_FOLDER", brain(tmp_path))
+    os.remove(a)
+    real_walk = os.walk
+
+    def walk_with_error(top, topdown=True, onerror=None, followlinks=False):
+        if onerror is not None:
+            onerror(OSError("injected walk error"))
+        return real_walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks)
+
+    monkeypatch.setattr(os, "walk", walk_with_error)
+    capsys.readouterr()
+    Jarvis.build_index()
+    out, _ = summary(capsys)
+    assert "WARNING" in out and "injected walk error" in out
+    assert docs_for(a) == a_before, "nothing may be deleted after a walk error"
+    assert a in load_cache(tmp_path)
+
+
+def test_S6_empty_folder_nonempty_index_delete_nothing(tmp_path, monkeypatch, capsys):
+    a = write_file(tmp_path, "a.txt", WORDS)
+    monkeypatch.setattr(Jarvis, "embed_text", good_embed)
+    Jarvis.build_index()
+    a_before = docs_for(a)
+    cache_before = load_cache(tmp_path)
+    assert a_before
+
+    os.remove(a)
+    capsys.readouterr()
+    Jarvis.build_index()
+    out, line = summary(capsys)
+
+    assert "WARNING" in out
+    assert docs_for(a) == a_before
+    assert load_cache(tmp_path) == cache_before
+    assert "removed=0" in line
+
+
+def test_S7_cache_entry_without_chunks_removed(tmp_path, monkeypatch, capsys):
+    b = write_file(tmp_path, "b.txt", WORDS)
+    ghost = brain(tmp_path, "ghost.txt")
+    monkeypatch.setattr(Jarvis, "embed_text", good_embed)
+    Jarvis.build_index()
+    cache = load_cache(tmp_path)
+    cache[ghost] = {"hash": "h", "chunks": 3}
+    Jarvis.save_index_cache(cache)
+    assert chroma_ids_for(ghost) == []
+
+    capsys.readouterr()
+    Jarvis.build_index()
+    out, line = summary(capsys)
+
+    cache = load_cache(tmp_path)
+    assert ghost not in cache and b in cache
+    assert "removed=1" in line and "failed=0" in line
+
+
+def test_S8_orphan_chunks_without_cache_entry_removed(tmp_path, monkeypatch):
+    b = write_file(tmp_path, "b.txt", WORDS)
+    ghost = brain(tmp_path, "deleted.txt")
+    monkeypatch.setattr(Jarvis, "embed_text", good_embed)
+    Jarvis.build_index()
+    put_chunks(ghost, 3, "orph")
+    assert len(chroma_ids_for(ghost)) == 3
+    assert ghost not in load_cache(tmp_path)
+    b_before = docs_for(b)
+
+    Jarvis.build_index()
+
+    assert chroma_ids_for(ghost) == []
+    assert docs_for(b) == b_before
+
+
+def test_S9_legacy_string_cache_entry_removed(tmp_path, monkeypatch):
+    b = write_file(tmp_path, "b.txt", WORDS)
+    ghost = brain(tmp_path, "old_legacy.txt")
+    monkeypatch.setattr(Jarvis, "embed_text", good_embed)
+    Jarvis.build_index()
+    put_chunks(ghost, 2, "leg")
+    cache = load_cache(tmp_path)
+    cache[ghost] = "legacy_md5_string"
+    Jarvis.save_index_cache(cache)
+
+    Jarvis.build_index()
+
+    assert chroma_ids_for(ghost) == []
+    cache = load_cache(tmp_path)
+    assert ghost not in cache and b in cache
+
+
+def test_S10_delete_failure_for_one_stale_file(tmp_path, monkeypatch, capsys):
+    a = write_file(tmp_path, "a.txt", WORDS)
+    b = write_file(tmp_path, "b.txt", WORDS.replace("w", "b"))
+    c = write_file(tmp_path, "c.txt", WORDS.replace("w", "c"))
+    monkeypatch.setattr(Jarvis, "embed_text", good_embed)
+    Jarvis.build_index()
+    c_before = docs_for(c)
+    a_before = docs_for(a)
+
+    os.remove(a)
+    os.remove(b)
+    col = get_col()
+    original_delete = col.delete
+
+    def failing_delete(ids=None, where=None):
+        if ids and any(i.startswith(a + "::") for i in ids):
+            raise RuntimeError("simulated delete failure")
+        return original_delete(ids=ids, where=where)
+
+    col.delete = failing_delete
+    capsys.readouterr()
+    Jarvis.build_index()
+    out, line = summary(capsys)
+
+    assert docs_for(a) == a_before, "a's chunks stay when its delete fails"
+    assert a in load_cache(tmp_path), "a's cache entry is kept"
+    assert chroma_ids_for(b) == [] and b not in load_cache(tmp_path)
+    assert docs_for(c) == c_before
+    assert "failed=1" in line and "removed=1" in line
+
+    col.delete = original_delete
+    capsys.readouterr()
+    Jarvis.build_index()
+    out, line = summary(capsys)
+    assert chroma_ids_for(a) == [] and a not in load_cache(tmp_path)
+    assert "failed=0" in line and "removed=1" in line
+
+
+def test_S11_second_run_removes_nothing(tmp_path, monkeypatch, capsys):
+    a = write_file(tmp_path, "a.txt", WORDS)
+    b = write_file(tmp_path, "b.txt", WORDS.replace("w", "b"))
+    monkeypatch.setattr(Jarvis, "embed_text", good_embed)
+    Jarvis.build_index()
+    os.remove(a)
+    Jarvis.build_index()
+
+    b_before, cache_before = docs_for(b), load_cache(tmp_path)
+    capsys.readouterr()
+    Jarvis.build_index()
+    out, line = summary(capsys)
+
+    assert "removed=0" in line and "failed=0" in line
+    assert docs_for(b) == b_before
+    assert load_cache(tmp_path) == cache_before
+
+
+def test_S12_unreadable_empty_oversized_files_keep_chunks(tmp_path, monkeypatch):
+    big = write_file(tmp_path, "big.txt", "word " * 230000)   # ~1.1 MB
+    empty = write_file(tmp_path, "empty.txt", WORDS.replace("w", "e"))
+    locked = write_file(tmp_path, "locked.txt", WORDS.replace("w", "l"))
+    monkeypatch.setattr(Jarvis, "embed_text", good_embed)
+    Jarvis.build_index()
+    before = {p: docs_for(p) for p in (big, empty, locked)}
+    assert all(before.values())
+
+    monkeypatch.setattr(Jarvis, "MAX_FILE_MB", 1)            # big.txt (~1.1 MB) is now "too large"
+    open(empty, "w").close()                                  # empty now
+    with open(locked, "a") as f:                              # content changes, then unreadable
+        f.write(" more")
+    os.chmod(locked, 0)
+    try:
+        Jarvis.build_index()
+    finally:
+        os.chmod(locked, 0o644)
+
+    for p in (big, empty, locked):
+        assert docs_for(p) == before[p], f"chunks of {p} must be untouched"

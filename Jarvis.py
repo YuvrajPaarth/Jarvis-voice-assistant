@@ -303,6 +303,61 @@ def _chroma_count_ok(collection, path: str, h: str, n: int) -> bool:
     return all(isinstance(i, str) and i.startswith(prefix) for i in ids)
 
 
+def _cleanup_stale(collection, cache: dict, skip_dirs: set):
+    """Remove Chroma chunks and cache entries for files no longer on disk.
+
+    Returns (removed, failed). Deletes nothing (and warns) if the folder is
+    missing, the walk reports an error, or the walk finds no files while the
+    index is non-empty.
+    """
+    if not os.path.isdir(FILES_FOLDER):
+        print(f"[index] WARNING: {FILES_FOLDER} is missing or not a directory; "
+              f"stale cleanup skipped, nothing deleted.")
+        return 0, 0
+
+    walk_errors = []
+    on_disk = set()
+    for root_dir, dirs, files in os.walk(FILES_FOLDER, onerror=walk_errors.append):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for fname in files:
+            on_disk.add(os.path.join(root_dir, fname))
+    if walk_errors:
+        print(f"[index] WARNING: error while scanning {FILES_FOLDER} ({walk_errors[0]}); "
+              f"stale cleanup skipped, nothing deleted.")
+        return 0, 0
+
+    try:
+        metas = collection.get(include=["metadatas"]).get("metadatas") or []
+    except Exception as e:
+        print(f"[index] WARNING: could not list indexed sources ({e}); "
+              f"stale cleanup skipped, nothing deleted.")
+        return 0, 0
+    chroma_sources = {m["source"] for m in metas if isinstance(m, dict) and "source" in m}
+
+    known = chroma_sources | set(cache.keys())
+    if not on_disk and known:
+        print(f"[index] WARNING: no files found in {FILES_FOLDER} but the index is "
+              f"non-empty; stale cleanup skipped, nothing deleted.")
+        return 0, 0
+
+    removed, failed = 0, 0
+    for path in sorted(known - on_disk):
+        try:
+            ids = collection.get(where={"source": path}, include=[]).get("ids", [])
+            if ids:
+                collection.delete(ids=ids)
+            if collection.get(where={"source": path}, include=[]).get("ids", []):
+                raise RuntimeError("chunks still present after delete")
+            cache.pop(path, None)
+            save_index_cache(cache)
+            removed += 1
+            print(f"[index] removed stale entry: {path}")
+        except Exception as e:
+            failed += 1
+            print(f"[index] could not remove stale entry {path}: {e} (will retry next run)")
+    return removed, failed
+
+
 def build_index():
     if chromadb is None:
         print("[FATAL] chromadb missing, cannot index.")
@@ -312,7 +367,9 @@ def build_index():
     cache = load_index_cache()
     SKIP_DIRS = {".git", "node_modules", "venv", ".venv", "__pycache__", ".jarvis"}
 
-    indexed, unchanged, failed = 0, 0, 0
+    removed, cleanup_failed = _cleanup_stale(collection, cache, SKIP_DIRS)
+
+    indexed, unchanged, failed = 0, 0, cleanup_failed
     for root_dir, dirs, files in os.walk(FILES_FOLDER):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for fname in files:
@@ -416,7 +473,7 @@ def build_index():
                 print(f"[index] Error indexing {fname}: {e}")
                 failed += 1
 
-    print(f"[index] indexed={indexed} unchanged={unchanged} failed={failed}")
+    print(f"[index] indexed={indexed} unchanged={unchanged} failed={failed} removed={removed}")
 
 
 def retrieve_context(question: str, k: int = TOP_K) -> str:
