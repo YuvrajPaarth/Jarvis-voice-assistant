@@ -31,7 +31,7 @@ RMS energy gate ──── silent? ──► skip (saves CPU)
 Whisper (local, base model)
     │
     ▼ "jarvis" heard
-PIN verification (SHA-256 hashed, spoken digits)
+PIN verification (salted scrypt hash, spoken digits)
     │
     ▼ unlocked
 Whisper (full question)
@@ -69,7 +69,7 @@ Prompt builder (question + retrieved context)
 | Audio | PyAudio |
 | TTS | macOS built-in `say` (Samantha voice) |
 | GUI | Tkinter (frameless, animated) |
-| Security | SHA-256 PIN hashing, config `chmod 600` |
+| Security | Salted scrypt PIN hashing, persistent lockout, config `chmod 600` |
 
 ---
 
@@ -101,7 +101,7 @@ pip install -r requirements.txt
 python3 setup_jarvis.py
 ```
 
-This saves your Gemini API key and optional voice PIN to `~/.jarvis/config.json` with owner-only permissions (`chmod 600`). The PIN is stored as a SHA-256 hash — never plain text.
+This saves your Gemini API key and voice PIN to `~/.jarvis/config.json` with owner-only permissions (`chmod 600`). The PIN is stored as a salted scrypt hash — never plain text. Protected actions stay blocked until a PIN is configured.
 
 > **Online mode is optional.** If you skip the API key, offline mode works fully without it.  
 > Get a free Gemini API key at [aistudio.google.com](https://aistudio.google.com).
@@ -127,7 +127,7 @@ Jarvis will index your files on first run (this takes a minute depending on how 
 
 | You say | What happens |
 |---|---|
-| *"Jarvis"* | Wakes up, asks for PIN if configured |
+| *"Jarvis"* | Wakes up only after a valid PIN; blocked if no PIN is configured |
 | *"What's in my notes?"* | RAG search over `~/jarvis_brain/`, answers from your files |
 | *"Tell me a joke"* | Ignores file context, responds naturally |
 | *"Switch to online"* | Switches to Gemini for the rest of the session |
@@ -168,7 +168,8 @@ Files created at runtime (not in repo):
 ~/.jarvis/
 ├── config.json        # API key + PIN hash (chmod 600)
 ├── chroma_db/         # ChromaDB vector store
-└── index_cache.json   # File hash cache (skip re-indexing unchanged files)
+├── index_cache.json   # File hash cache (skip re-indexing unchanged files)
+└── pin_state.json     # Persistent failed-attempt lockout state (chmod 600)
 
 ~/jarvis_brain/        # Your personal files for RAG
 ```

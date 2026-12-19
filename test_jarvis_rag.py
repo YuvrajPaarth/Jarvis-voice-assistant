@@ -7,6 +7,7 @@ _collection to stay fully isolated in tmp_path.
 """
 import importlib
 import json
+import math
 import os
 import sys
 import types
@@ -58,8 +59,20 @@ def _make_chromadb_stub():
                     "metadatas": [v["metadata"] for _, v in items],
                     "documents": [v["document"] for _, v in items]}
 
-        def query(self, query_embeddings, n_results):
-            return {"documents": [[]], "metadatas": [[]]}
+        def query(self, query_embeddings, n_results, include=None):
+            q = query_embeddings[0]
+
+            def dist(v):
+                num = sum(a * b for a, b in zip(q, v))
+                den = math.sqrt(sum(a * a for a in q)) * math.sqrt(sum(b * b for b in v))
+                return 1.0 - num / den if den else 1.0
+
+            ranked = sorted(((dist(v["embedding"]), k, v) for k, v in self._data.items()),
+                            key=lambda t: t[0])[:n_results]
+            return {"ids": [[k for _, k, _ in ranked]],
+                    "documents": [[v["document"] for _, _, v in ranked]],
+                    "metadatas": [[v["metadata"] for _, _, v in ranked]],
+                    "distances": [[d for d, _, _ in ranked]]}
 
         def count(self):
             return len(self._data)
@@ -103,6 +116,8 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(Jarvis, "FILES_FOLDER", str(files_dir))
     monkeypatch.setattr(Jarvis, "CHROMA_PATH", str(chroma_dir))
     monkeypatch.setattr(Jarvis, "INDEX_CACHE", cache_path)
+    monkeypatch.setattr(Jarvis, "_config", {})          # never read the user's real config
+    monkeypatch.setattr(Jarvis, "RELEVANCE_MAX_DISTANCE", 0.50, raising=False)
 
     if not os.environ.get("JARVIS_REAL_CHROMA"):
         # Fresh in-memory chromadb for each test
@@ -845,3 +860,194 @@ def test_S12_unreadable_empty_oversized_files_keep_chunks(tmp_path, monkeypatch)
 
     for p in (big, empty, locked):
         assert docs_for(p) == before[p], f"chunks of {p} must be untouched"
+
+
+# ###########################################################################
+# P3 – retrieval relevance threshold tests (R1..R8)
+# Vectors are 2-D; the query is always [1, 0]. A chunk stored at
+# vec_at(d) has cosine distance d from the query.
+# ###########################################################################
+QVEC = [1.0, 0.0]
+
+
+def vec_at(d):
+    c = 1.0 - d
+    return [c, math.sqrt(1.0 - c * c)]
+
+
+def seed(tmp_path, items):
+    """items: list of (filename, text, distance). Stores one chunk per item."""
+    col = get_col()
+    for name, text, d in items:
+        path = brain(tmp_path, name)
+        col.upsert(ids=[f"{path}::seed::0"], embeddings=[vec_at(d)],
+                   documents=[text], metadatas=[{"source": path}])
+
+
+def use_query_vec(monkeypatch):
+    monkeypatch.setattr(Jarvis, "embed_text", lambda t: list(QVEC))
+
+
+class StubCollection:
+    """Returns canned query results and records the call arguments."""
+    def __init__(self, results):
+        self.results, self.calls = results, []
+
+    def query(self, **kw):
+        self.calls.append(kw)
+        return self.results
+
+
+def use_stub(monkeypatch, results):
+    stub = StubCollection(results)
+    monkeypatch.setattr(Jarvis, "_collection", stub)
+    return stub
+
+
+def block(name, text):
+    return f"--- {name} ---\n{text}"
+
+
+def test_R1_threshold_boundary(tmp_path, monkeypatch):
+    use_query_vec(monkeypatch)
+    seed(tmp_path, [("near.txt", "near text", 0.30),
+                    ("edge.txt", "edge text", 0.50),
+                    ("far.txt", "far text", 0.70)])
+
+    out = Jarvis.retrieve_context("q")           # default threshold 0.50
+    assert "near text" in out and "far text" not in out
+
+    # exactly-equal: use the distance Chroma actually reports for edge.txt as the threshold
+    res = get_col().query(query_embeddings=[QVEC], n_results=3,
+                          include=["metadatas", "distances"])
+    d_edge = next(d for m, d in zip(res["metadatas"][0], res["distances"][0])
+                  if m["source"].endswith("edge.txt"))
+    monkeypatch.setattr(Jarvis, "_config", {"relevance_max_distance": d_edge})
+    out = Jarvis.retrieve_context("q")
+    assert "near text" in out and "edge text" in out, "distance == threshold must be kept"
+    assert "far text" not in out
+
+
+def test_R2_all_above_threshold(tmp_path, monkeypatch, capsys):
+    use_query_vec(monkeypatch)
+    seed(tmp_path, [("a.txt", "aaa", 0.70), ("b.txt", "bbb", 0.90)])
+    capsys.readouterr()
+    assert Jarvis.retrieve_context("q") == ""
+    out = capsys.readouterr().out
+    assert "[rag] kept 0/2 best=0.700 threshold=0.500" in out
+
+
+def test_R3_config_override_and_invalid_values(tmp_path, monkeypatch, capsys):
+    use_query_vec(monkeypatch)
+    seed(tmp_path, [("near.txt", "near text", 0.30), ("far.txt", "far text", 0.70)])
+
+    monkeypatch.setattr(Jarvis, "_config", {"relevance_max_distance": 0.8})
+    out = Jarvis.retrieve_context("q")
+    assert "near text" in out and "far text" in out
+
+    monkeypatch.setattr(Jarvis, "_config", {"relevance_max_distance": 0.2})
+    assert Jarvis.retrieve_context("q") == ""
+
+    for bad in ["0.9", 0, -1, float("nan"), None, float("inf"), True]:
+        monkeypatch.setattr(Jarvis, "_config", {"relevance_max_distance": bad})
+        capsys.readouterr()
+        out = Jarvis.retrieve_context("q")
+        printed = capsys.readouterr().out
+        assert "invalid relevance_max_distance" in printed, f"no warning for {bad!r}"
+        assert "threshold=0.500" in printed, f"constant not used for {bad!r}"
+        assert "near text" in out and "far text" not in out
+
+
+def test_R4_cap_of_k(tmp_path, monkeypatch, capsys):
+    use_query_vec(monkeypatch)
+    assert Jarvis.TOP_K == 4
+    seed(tmp_path, [(f"f{i}.txt", f"text {i}", 0.05 * (i + 1)) for i in range(6)])
+    out = Jarvis.retrieve_context("q")
+    assert len(out.split("\n\n")) == 4                               # exactly 4 blocks
+    assert "text 0" in out and "text 3" in out and "text 4" not in out
+    assert len(Jarvis.retrieve_context("q", k=2).split("\n\n")) == 2
+
+
+def test_R5_format_and_ascending_order(tmp_path, monkeypatch):
+    use_query_vec(monkeypatch)
+    # real/fake backend ordering
+    seed(tmp_path, [("x.txt", "text x", 0.40), ("y.txt", "text y", 0.10),
+                    ("z.txt", "text z", 0.25)])
+    expected = "\n\n".join([block("y.txt", "text y"), block("z.txt", "text z"),
+                            block("x.txt", "text x")])
+    assert Jarvis.retrieve_context("q") == expected
+
+    # unsorted results from the collection must still come out ascending
+    stub = use_stub(monkeypatch, {
+        "documents": [["t_far", "t_near", "t_mid"]],
+        "metadatas": [[{"source": "/p/far.txt"}, {"source": "/p/near.txt"},
+                       {"source": "/p/mid.txt"}]],
+        "distances": [[0.4, 0.1, 0.2]],
+    })
+    assert Jarvis.retrieve_context("q") == "\n\n".join(
+        [block("near.txt", "t_near"), block("mid.txt", "t_mid"), block("far.txt", "t_far")])
+    assert stub.calls[0]["include"] == ["documents", "metadatas", "distances"]
+    assert stub.calls[0]["n_results"] == Jarvis.TOP_K
+
+
+def test_R6_failures_return_empty(tmp_path, monkeypatch):
+    # embed fails
+    monkeypatch.setattr(Jarvis, "embed_text", lambda t: None)
+    assert Jarvis.retrieve_context("q") == ""
+
+    # empty collection
+    use_query_vec(monkeypatch)
+    assert Jarvis.retrieve_context("q") == ""
+
+    # query raises
+    col = get_col()
+
+    def boom(**kw):
+        raise RuntimeError("query exploded")
+
+    col.query = boom
+    assert Jarvis.retrieve_context("q") == ""
+
+    # chromadb missing
+    monkeypatch.setattr(Jarvis, "chromadb", None)
+    assert Jarvis.retrieve_context("q") == ""
+
+
+def test_R7_missing_or_bad_distances_dropped(monkeypatch, capsys):
+    use_query_vec(monkeypatch)
+    metas = [[{"source": "/p/a.txt"}, {"source": "/p/b.txt"},
+              {"source": "/p/c.txt"}, {"source": "/p/d.txt"}]]
+    docs = [["A", "B", "C", "D"]]
+
+    use_stub(monkeypatch, {"documents": docs, "metadatas": metas,
+                           "distances": [[0.2, None, "bad", float("nan")]]})
+    capsys.readouterr()
+    assert Jarvis.retrieve_context("q") == block("a.txt", "A")
+    assert "[rag] kept 1/4 best=0.200" in capsys.readouterr().out
+
+    # distances list shorter than documents
+    use_stub(monkeypatch, {"documents": docs, "metadatas": metas, "distances": [[0.2]]})
+    assert Jarvis.retrieve_context("q") == block("a.txt", "A")
+
+    # no distances key at all
+    use_stub(monkeypatch, {"documents": docs, "metadatas": metas})
+    capsys.readouterr()
+    assert Jarvis.retrieve_context("q") == ""
+    assert "kept 0/4 best=none" in capsys.readouterr().out
+
+    # distances is None
+    use_stub(monkeypatch, {"documents": docs, "metadatas": metas, "distances": None})
+    assert Jarvis.retrieve_context("q") == ""
+
+
+def test_R8_collection_metric_is_cosine():
+    if not os.environ.get("JARVIS_REAL_CHROMA"):
+        pytest.skip("needs real Chroma (JARVIS_REAL_CHROMA=1)")
+    col = Jarvis.get_collection()
+    assert col.metadata.get("hnsw:space") == "cosine"
+    assert col.configuration["hnsw"]["space"] == "cosine"
+    # behavioural check: identical vectors -> 0, orthogonal -> 1 (L2 would give 0 and 2)
+    col.upsert(ids=["i", "o"], embeddings=[[1.0, 0.0], [0.0, 1.0]],
+               documents=["i", "o"], metadatas=[{"source": "s"}, {"source": "s"}])
+    r = col.query(query_embeddings=[[1.0, 0.0]], n_results=2, include=["distances"])
+    assert r["distances"][0] == pytest.approx([0.0, 1.0], abs=1e-6)

@@ -1,0 +1,29 @@
+{
+  "label_basis": "Answerable means the current indexed corpus contains enough evidence. Q17-Q22 target Cover Letter.pages, which is currently not indexed; Q23-Q24 are answerable from about_me.txt.",
+  "questions": [
+    {"id": 1, "answerable": true, "expected_source": "Earth.pdf", "question": "What does the Big Bang theory explain about the origin of the universe?"},
+    {"id": 2, "answerable": true, "expected_source": "Earth.pdf", "question": "What evidence did Edwin Hubble provide for an expanding universe?"},
+    {"id": 3, "answerable": true, "expected_source": "Earth.pdf", "question": "Why is the balloon analogy only partly accurate for explaining the expanding universe?"},
+    {"id": 4, "answerable": true, "expected_source": "Earth.pdf", "question": "How do nebulae develop into stars?"},
+    {"id": 5, "answerable": true, "expected_source": "Earth.pdf", "question": "What are planetesimals, and how do they contribute to planet formation?"},
+    {"id": 6, "answerable": true, "expected_source": "Earth.pdf", "question": "What is differentiation in the context of Earth’s internal structure?"},
+    {"id": 7, "answerable": true, "expected_source": "Earth.pdf", "question": "Which gases were released during the early evolution of Earth’s atmosphere?"},
+    {"id": 8, "answerable": true, "expected_source": "Earth.pdf", "question": "How did photosynthesis change the composition of Earth’s atmosphere?"},
+    {"id": 9, "answerable": true, "expected_source": "The Shining by Stephen King.pdf", "question": "What job does Jack Torrance seek at the Overlook Hotel?"},
+    {"id": 10, "answerable": true, "expected_source": "The Shining by Stephen King.pdf", "question": "Why is the Overlook Hotel’s isolation important to the story?"},
+    {"id": 11, "answerable": true, "expected_source": "The Shining by Stephen King.pdf", "question": "What boiler-safety responsibilities does Watson explain to Jack?"},
+    {"id": 12, "answerable": true, "expected_source": "The Shining by Stephen King.pdf", "question": "What do the old papers and records in the hotel basement suggest about the Overlook’s history?"},
+    {"id": 13, "answerable": true, "expected_source": "The Shining by Stephen King.pdf", "question": "What happened to the first winter caretaker, Grady, and his family?"},
+    {"id": 14, "answerable": true, "expected_source": "The Shining by Stephen King.pdf", "question": "Why is Danny frightened by the idea of divorce?"},
+    {"id": 15, "answerable": true, "expected_source": "The Shining by Stephen King.pdf", "question": "How do Danny’s unusual perceptions affect his understanding of his parents?"},
+    {"id": 16, "answerable": true, "expected_source": "The Shining by Stephen King.pdf", "question": "What role does the Overlook Hotel play in creating suspense in The Shining?"},
+    {"id": 17, "answerable": false, "expected_source": "Cover Letter.pages", "question": "Which position is Yuvraj applying for at Microsoft?"},
+    {"id": 18, "answerable": false, "expected_source": "Cover Letter.pages", "question": "What three major project areas are highlighted in the cover letter?"},
+    {"id": 19, "answerable": false, "expected_source": "Cover Letter.pages", "question": "How was HR analytics used to improve workforce-management decisions?"},
+    {"id": 20, "answerable": false, "expected_source": "Cover Letter.pages", "question": "How did Power BI dashboards provide business insights?"},
+    {"id": 21, "answerable": false, "expected_source": "Cover Letter.pages", "question": "Which tools were used for customer analytics in the cover letter?"},
+    {"id": 22, "answerable": false, "expected_source": "Cover Letter.pages", "question": "Why does Yuvraj want to work at Microsoft?"},
+    {"id": 23, "answerable": true, "expected_source": "about_me.txt", "question": "What career does Yuvraj plan to pursue?"},
+    {"id": 24, "answerable": true, "expected_source": "about_me.txt", "question": "Where does Yuvraj live?"}
+  ]
+}
